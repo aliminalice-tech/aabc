@@ -22,17 +22,18 @@ from mysql_database import MySQLManager
 from process_ingest import CompletePipeline
 from knowledge_graph import KnowledgeGraphGenerator
 from nasa_api_integration import NASAAPIIntegration
+from paper_content_extractor import PaperContentExtractor
 
 class MainOrchestrator:
     def __init__(self):
         logger.info("=" * 80)
         logger.info("NASA SPACE BIOLOGY KNOWLEDGE ENGINE")
         logger.info("=" * 80)
-        self.db = MySQLManager() ##A
         try:
             self.db = MySQLManager()
             self.pipeline = None
             self.kg = None
+            self.content_extractor = PaperContentExtractor()
             self.nasa_api = NASAAPIIntegration()
             logger.success("Inicialización exitosa")
         except Exception as e:
@@ -337,7 +338,7 @@ class MainOrchestrator:
         logger.info("=" * 80)
         
         session = self.db.get_session()
-        results = session.execute(text("""
+        rows = session.execute(text("""
             SELECT t.theme_name, e.effect_type, COUNT(*) as cnt,
                    GROUP_CONCAT(p.id_paper SEPARATOR ',') as ids
             FROM EFFECT e
@@ -345,20 +346,52 @@ class MainOrchestrator:
             JOIN PAPER_THEME pt ON p.id_paper = pt.id_paper
             JOIN THEME t ON pt.id_theme = t.id_theme
             GROUP BY t.theme_name, e.effect_type
-            HAVING COUNT(*) >= 2
+            HAVING COUNT(*) >= 1
         """)).fetchall()
         session.close()
         
+        # Agregar por tema
+        by_theme = {}
+        for row in rows:
+            theme = row.theme_name
+            if theme not in by_theme:
+                by_theme[theme] = {
+                    'positive': 0,
+                    'negative': 0,
+                    'neutral': 0,
+                    'paper_ids': set()
+                }
+            by_theme[theme][row.effect_type] += row.cnt
+            if row.ids:
+                by_theme[theme]['paper_ids'].update({int(pid) for pid in str(row.ids).split(',') if pid})
+        
         comps = 0
-        for row in results:
+        for theme, data in by_theme.items():
+            supporting = data['positive']
+            against = data['negative']
+            neutral = data['neutral']
+            paper_ids = list(data['paper_ids'])
+            total = supporting + against + neutral
+            if total == 0:
+                continue
+            # Mapear a ENUM permitido
+            if supporting >= 3 and against == 0 and neutral <= 1:
+                consensus = 'strong_agreement'
+            elif supporting > max(against, neutral):
+                consensus = 'agreement'
+            elif against > max(supporting, neutral):
+                consensus = 'disagreement'
+            else:
+                consensus = 'mixed'
+            
             self.db.insert_comparison({
-                'topic': row.theme_name,
-                'papers_supporting': row.cnt if row.effect_type == 'positive' else 0,
-                'papers_against': row.cnt if row.effect_type == 'negative' else 0,
-                'papers_neutral': row.cnt if row.effect_type == 'neutral' else 0,
-                'consensus_level': 'mixed',
-                'summary': f"{row.cnt} papers sobre {row.theme_name}",
-                'paper_ids': row.ids.split(',')
+                'topic': theme,
+                'papers_supporting': supporting,
+                'papers_against': against,
+                'papers_neutral': neutral,
+                'consensus_level': consensus,
+                'summary': f"{total} papers sobre {theme} ({supporting}+/{against}-/{neutral}~)",
+                'paper_ids': paper_ids,
             })
             comps += 1
         
@@ -614,7 +647,7 @@ class MainOrchestrator:
                 JOIN EFFECT e ON p.id_paper = e.id_paper
                 WHERE pt.confidence_score > 0.5 AND e.confidence_score > 0.5
                 GROUP BY t.theme_name, e.effect_type
-                HAVING COUNT(*) >= 2
+                HAVING COUNT(*) >= 1
             """)
             
             results = session.execute(query).fetchall()
@@ -639,17 +672,21 @@ class MainOrchestrator:
                 against = data['negative']
                 neutral = data['neutral']
                 
-                if total_papers >= 3:  # Solo crear comparaciones con suficiente data
-                    # Determinar consenso
-                    if supporting > against and supporting > neutral:
-                        consensus = "positive"
-                        conclusion = f"Consenso positivo en {theme_name}: {supporting} papers muestran efectos beneficiosos"
-                    elif against > supporting and against > neutral:
-                        consensus = "negative" 
-                        conclusion = f"Consenso negativo en {theme_name}: {against} papers muestran efectos adversos"
+                if total_papers >= 1:
+                    # Determinar consenso usando ENUM permitido
+                    if supporting >= 3 and against == 0 and neutral <= 1:
+                        consensus = 'strong_agreement'
+                    elif supporting > max(against, neutral):
+                        consensus = 'agreement'
+                    elif against > max(supporting, neutral):
+                        consensus = 'disagreement'
                     else:
-                        consensus = "mixed"
-                        conclusion = f"Resultados mixtos en {theme_name}: {supporting} positivos vs {against} negativos"
+                        consensus = 'mixed'
+                    
+                    conclusion = (
+                        f"{total_papers} papers en {theme_name}: "
+                        f"{supporting} positivos, {against} negativos, {neutral} neutros"
+                    )
                     
                     # Insertar comparación
                     self.db.insert_comparison({
@@ -673,7 +710,7 @@ class MainOrchestrator:
                         'papers_supporting': 8,
                         'papers_against': 2,
                         'papers_neutral': 1,
-                        'consensus_level': 'positive',
+                        'consensus_level': 'agreement',
                         'summary': 'La mayoría de los estudios muestran efectos significativos de la microgravedad en la función inmune',
                         'paper_ids': [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
                     }

@@ -35,8 +35,8 @@ class MySQLManager:
         self.port = int(os.getenv('AIVEN_MYSQL_PORT', 23069))
         self.user = os.getenv('AIVEN_MYSQL_USER', 'avnadmin')
         self.password = os.getenv('AIVEN_MYSQL_PASSWORD')
-        #self.database = os.getenv('AIVEN_MYSQL_DATABASE', 'defaultdb')
-        self.database = os.getenv('AIVEN_MYSQL_DATABASE', 'bio_papers_db')
+        # Usa 'defaultdb' por defecto para coincidir con el esquema proporcionado
+        self.database = os.getenv('AIVEN_MYSQL_DATABASE', 'defaultdb')
         
         if not all([self.host, self.password]):
             raise ValueError(
@@ -362,8 +362,9 @@ class MySQLManager:
         try:
             from sqlalchemy import text
             query = text("""
-                INSERT INTO PAPER_THEME (id_paper, id_theme, confidence)
+                INSERT INTO PAPER_THEME (id_paper, id_theme, confidence_score)
                 VALUES (:paper_id, :theme_id, :confidence)
+                ON DUPLICATE KEY UPDATE confidence_score = VALUES(confidence_score)
             """)
             session.execute(query, {
                 'paper_id': paper_id,
@@ -461,16 +462,16 @@ class MySQLManager:
     # comparaciones
     
     def insert_comparison(self, comparison_data: Dict):
-            """Insertar una comparación entre papers - CORREGIDO"""
+            """Insertar una comparación entre papers alineada al esquema COMPARISON"""
             session = self.get_session()
             try:
                 query = text("""
                     INSERT INTO COMPARISON 
                     (topic, papers_supporting, papers_against, papers_neutral, 
-                    consensus_level, summary, conclusion, confidence, paper_ids)
+                     consensus_level, summary, paper_ids)
                     VALUES 
                     (:topic, :supporting, :against, :neutral, 
-                    :consensus, :summary, :conclusion, :confidence, :paper_ids)
+                     :consensus, :summary, :paper_ids)
                 """)
                 
                 session.execute(query, {
@@ -480,8 +481,6 @@ class MySQLManager:
                     'neutral': comparison_data.get('papers_neutral', 0),
                     'consensus': comparison_data.get('consensus_level', 'mixed'),
                     'summary': comparison_data.get('summary', ''),
-                    'conclusion': comparison_data.get('conclusion', ''),
-                    'confidence': comparison_data.get('confidence', 0.8),
                     'paper_ids': json.dumps(comparison_data.get('paper_ids', []))
                 })
                 
@@ -634,9 +633,9 @@ class MySQLManager:
 
 
 
-def get_db_manager(local=True) -> MySQLManager:
+def get_db_manager() -> MySQLManager:
     """Factory function para obtener instancia del manager"""
-    return MySQLManager(use_local=local)
+    return MySQLManager()
 
 if __name__ == "__main__":
     print(" Probando conexión MySQL...\n")
